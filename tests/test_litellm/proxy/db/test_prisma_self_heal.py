@@ -314,3 +314,112 @@ async def test_lightweight_reconnect_skips_kill_on_successful_disconnect(mock_pr
         await client._run_reconnect_cycle(timeout_seconds=5.0)
 
     mock_kill.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Tests for the multi-probe keepalive watchdog loop
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_watchdog_runs_n_concurrent_probes(mock_proxy_logging):
+    """
+    When _db_keepalive_probe_count=3, the watchdog must issue 3 concurrent
+    SELECT 1 probes per cycle so all pool connections are kept warm.
+    """
+    client = PrismaClient(database_url="mock://test", proxy_logging_obj=mock_proxy_logging)
+    client._db_keepalive_probe_count = 3
+    client._db_health_watchdog_interval_seconds = 0  # don't actually sleep
+
+    call_count = 0
+
+    async def fake_query_raw(sql):
+        nonlocal call_count
+        call_count += 1
+        return [{"result": 1}]
+
+    client.db.query_raw = fake_query_raw
+
+    # Run exactly one watchdog iteration then cancel
+    task = asyncio.create_task(client._db_health_watchdog_loop())
+    await asyncio.sleep(0)  # let coroutine start
+    await asyncio.sleep(0)  # let probes run
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+    assert call_count == 3, f"Expected 3 probes, got {call_count}"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_reconnects_once_on_multiple_failed_probes(mock_proxy_logging):
+    """
+    When multiple probes fail with a transport error, attempt_db_reconnect
+    should be called exactly once (not N times).
+    """
+    client = PrismaClient(database_url="mock://test", proxy_logging_obj=mock_proxy_logging)
+    client._db_keepalive_probe_count = 3
+    client._db_health_watchdog_interval_seconds = 0
+
+    transport_error = Exception("Can't reach database server")
+
+    async def fake_query_raw(sql):
+        raise transport_error
+
+    client.db.query_raw = fake_query_raw
+
+    reconnect_calls = 0
+
+    async def fake_reconnect(**kwargs):
+        nonlocal reconnect_calls
+        reconnect_calls += 1
+        return True
+
+    with patch.object(client, "attempt_db_reconnect", side_effect=fake_reconnect):
+        task = asyncio.create_task(client._db_health_watchdog_loop())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert reconnect_calls == 1, f"Expected 1 reconnect call, got {reconnect_calls}"
+
+
+@pytest.mark.asyncio
+async def test_parse_connection_limit_from_url():
+    """_parse_connection_limit_from_url should extract connection_limit correctly."""
+    from litellm.proxy.utils import _parse_connection_limit_from_url
+
+    assert _parse_connection_limit_from_url(
+        "postgresql://user:pass@host:5432/db?connection_limit=20&pool_timeout=60"
+    ) == 20
+    assert _parse_connection_limit_from_url(
+        "postgresql://user:pass@host:5432/db"
+    ) == 10  # fallback
+    assert _parse_connection_limit_from_url("") == 10  # fallback
+
+
+@pytest.mark.asyncio
+async def test_keepalive_probe_count_auto_detected_from_url(mock_proxy_logging):
+    """PrismaClient should auto-detect _db_keepalive_probe_count from connection_limit in URL."""
+    client = PrismaClient(
+        database_url="postgresql://user:pass@host:5432/db?connection_limit=5",
+        proxy_logging_obj=mock_proxy_logging,
+    )
+    assert client._db_keepalive_probe_count == 5
+
+
+@pytest.mark.asyncio
+async def test_keepalive_probe_count_env_override(mock_proxy_logging, monkeypatch):
+    """PRISMA_KEEPALIVE_PROBE_COUNT env var should override the auto-detected value."""
+    monkeypatch.setenv("PRISMA_KEEPALIVE_PROBE_COUNT", "7")
+    client = PrismaClient(
+        database_url="postgresql://user:pass@host:5432/db?connection_limit=20",
+        proxy_logging_obj=mock_proxy_logging,
+    )
+    assert client._db_keepalive_probe_count == 7

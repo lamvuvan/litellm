@@ -2352,6 +2352,17 @@ async def _lookup_deprecated_key(
     return None
 
 
+def _parse_connection_limit_from_url(database_url: str) -> int:
+    """Parse connection_limit from DATABASE_URL query string; fallback to 10."""
+    from urllib.parse import parse_qs, urlparse
+
+    try:
+        params = parse_qs(urlparse(database_url).query)
+        return int(params.get("connection_limit", ["10"])[0])
+    except Exception:
+        return 10
+
+
 class PrismaClient:
     spend_log_transactions: List = []
     _spend_log_transactions_lock = asyncio.Lock()
@@ -2424,6 +2435,13 @@ class PrismaClient:
         self._db_auth_reconnect_lock_timeout_seconds: float = max(
             0.0,
             float(os.getenv("PRISMA_AUTH_RECONNECT_LOCK_TIMEOUT_SECONDS", "0.1")),
+        )
+        # Number of concurrent SELECT 1 probes per watchdog cycle — one probe per
+        # pool connection keeps ALL connections warm, not just one.  Auto-detected
+        # from connection_limit in DATABASE_URL; override with PRISMA_KEEPALIVE_PROBE_COUNT.
+        _parsed_pool_size = _parse_connection_limit_from_url(database_url or "")
+        self._db_keepalive_probe_count: int = max(
+            1, int(os.getenv("PRISMA_KEEPALIVE_PROBE_COUNT", str(_parsed_pool_size)))
         )
         self._consecutive_reconnect_failures: int = 0
         self._reconnect_escalation_threshold: int = max(
@@ -4210,11 +4228,13 @@ class PrismaClient:
             self._db_health_watchdog_loop()
         )
         verbose_proxy_logger.info(
-            "Started Prisma DB health watchdog (interval=%ss, reconnect_cooldown=%ss, probe_timeout=%ss, reconnect_timeout=%ss)",
+            "Started Prisma DB health watchdog (interval=%ss, reconnect_cooldown=%ss, "
+            "probe_timeout=%ss, reconnect_timeout=%ss, keepalive_probe_count=%s)",
             self._db_health_watchdog_interval_seconds,
             self._db_reconnect_cooldown_seconds,
             self._db_health_watchdog_probe_timeout_seconds,
             self._db_watchdog_reconnect_timeout_seconds,
+            self._db_keepalive_probe_count,
         )
         await self._start_engine_watcher()
 
@@ -4235,24 +4255,37 @@ class PrismaClient:
         while True:
             try:
                 await asyncio.sleep(self._db_health_watchdog_interval_seconds)
-                await asyncio.wait_for(
-                    self.db.query_raw("SELECT 1"),
-                    timeout=self._db_health_watchdog_probe_timeout_seconds,
-                )
+                # Run one probe per pool connection concurrently so ALL connections
+                # are kept warm, not just one.  return_exceptions=True prevents a
+                # single failing probe from short-circuiting the others.
+                probes = [
+                    asyncio.wait_for(
+                        self.db.query_raw("SELECT 1"),
+                        timeout=self._db_health_watchdog_probe_timeout_seconds,
+                    )
+                    for _ in range(self._db_keepalive_probe_count)
+                ]
+                results = await asyncio.gather(*probes, return_exceptions=True)
+                for result in results:
+                    if not isinstance(result, BaseException):
+                        continue
+                    if isinstance(result, asyncio.CancelledError):
+                        return
+                    if (
+                        isinstance(result, asyncio.TimeoutError)
+                        or PrismaDBExceptionHandler.is_database_connection_error(result)
+                    ):
+                        await self.attempt_db_reconnect(
+                            reason="db_health_watchdog_connection_error",
+                            timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
+                        )
+                    break  # one reconnect is sufficient regardless of how many probes failed
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                if isinstance(
-                    e, asyncio.TimeoutError
-                ) or PrismaDBExceptionHandler.is_database_connection_error(e):
-                    await self.attempt_db_reconnect(
-                        reason="db_health_watchdog_connection_error",
-                        timeout_seconds=self._db_watchdog_reconnect_timeout_seconds,
-                    )
-                else:
-                    verbose_proxy_logger.debug(
-                        "Prisma DB health watchdog observed non-DB error: %s", e
-                    )
+                verbose_proxy_logger.debug(
+                    "Prisma DB health watchdog observed non-DB error: %s", e
+                )
 
     @backoff.on_exception(
         backoff.expo,
